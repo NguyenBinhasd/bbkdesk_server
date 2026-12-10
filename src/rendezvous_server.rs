@@ -48,6 +48,11 @@ enum Data {
 }
 
 const REG_TIMEOUT: i64 = 30_000;
+// BBKDesk: nhịp tim cho máy đăng ký qua TCP/WebSocket. Máy chủ gửi khung rỗng, máy trả lại khung rỗng;
+// mỗi lần trả lại thì máy được tính là còn trực tuyến (phải nhỏ hơn REG_TIMEOUT).
+const TCP_HEARTBEAT_SECS: u64 = 12;
+// Báo cho máy: sau keep_alive * 1.5 giây không nhận được gì thì kết nối lại
+const TCP_KEEP_ALIVE_SECS: i32 = 30;
 type TcpStreamSink = SplitSink<Framed<TcpStream, BytesCodec>, Bytes>;
 type WsSink = SplitSink<tokio_tungstenite::WebSocketStream<TcpStream>, tungstenite::Message>;
 enum Sink {
@@ -55,6 +60,8 @@ enum Sink {
     Ws(WsSink),
 }
 type Sender = mpsc::UnboundedSender<Data>;
+// BBKDesk: kênh gửi tin tới một máy đã đăng ký qua TCP/WebSocket
+type PeerTx = mpsc::UnboundedSender<RendezvousMessage>;
 type Receiver = mpsc::UnboundedReceiver<Data>;
 static ROTATION_RELAY_SERVER: AtomicUsize = AtomicUsize::new(0);
 type RelayServers = Vec<String>;
@@ -152,6 +159,9 @@ struct Inner {
 #[derive(Clone)]
 pub struct RendezvousServer {
     tcp_punch: Arc<Mutex<HashMap<SocketAddr, Sink>>>,
+    // BBKDesk: máy đăng ký qua TCP/WebSocket (không có UDP khi chạy sau Cloudflare Tunnel),
+    // khoá theo địa chỉ kết nối; tin gửi tới máy đó đi qua kênh này thay cho UDP
+    tcp_peers: Arc<Mutex<HashMap<SocketAddr, PeerTx>>>,
     pm: PeerMap,
     tx: Sender,
     relay_servers: Arc<RelayServers>,
@@ -207,6 +217,7 @@ impl RendezvousServer {
         };
         let mut rs = Self {
             tcp_punch: Arc::new(Mutex::new(HashMap::new())),
+            tcp_peers: Arc::new(Mutex::new(HashMap::new())),
             pm,
             tx: tx.clone(),
             relay_servers: Default::default(),
@@ -339,7 +350,13 @@ impl RendezvousServer {
                 }
                 Some(data) = rx.recv() => {
                     match data {
-                        Data::Msg(msg, addr) => { allow_err!(socket.send(msg.as_ref(), addr).await); }
+                        Data::Msg(msg, addr) => {
+                            let peer_tx = self.tcp_peers.lock().await.get(&try_into_v4(addr)).cloned();
+                            match peer_tx {
+                                Some(tx) => { tx.send(*msg).ok(); }
+                                None => { allow_err!(socket.send(msg.as_ref(), addr).await); }
+                            }
+                        }
                         Data::RelayServers0(rs) => { self.parse_relay_servers(&rs); }
                         Data::RelayServers(rs) => { self.relay_servers = Arc::new(rs); }
                     }
@@ -440,89 +457,9 @@ impl RendezvousServer {
                     }
                 }
                 Some(rendezvous_message::Union::RegisterPk(rk)) => {
-                    if rk.uuid.is_empty() || rk.pk.is_empty() {
-                        return Ok(());
+                    if let Some(res) = self.register_pk(rk, addr).await {
+                        send_rk_res(socket, addr, res).await?;
                     }
-                    let id = rk.id;
-                    let ip = addr.ip().to_string();
-                    if id.len() < 6 || id.len() > MAX_PEER_ID_LEN {
-                        return send_rk_res(socket, addr, UUID_MISMATCH).await;
-                    } else if !self.check_ip_blocker(&ip, &id).await {
-                        return send_rk_res(socket, addr, TOO_FREQUENT).await;
-                    }
-                    let peer = self.pm.get_or(&id).await;
-                    let (changed, ip_changed) = {
-                        let peer = peer.read().await;
-                        if peer.uuid.is_empty() {
-                            (true, false)
-                        } else {
-                            if peer.uuid == rk.uuid {
-                                if peer.info.ip != ip && peer.pk != rk.pk {
-                                    log::warn!(
-                                        "Peer {} ip/pk mismatch: {}/{:?} vs {}/{:?}",
-                                        id,
-                                        ip,
-                                        rk.pk,
-                                        peer.info.ip,
-                                        peer.pk,
-                                    );
-                                    drop(peer);
-                                    return send_rk_res(socket, addr, UUID_MISMATCH).await;
-                                }
-                            } else {
-                                log::warn!(
-                                    "Peer {} uuid mismatch: {:?} vs {:?}",
-                                    id,
-                                    rk.uuid,
-                                    peer.uuid
-                                );
-                                drop(peer);
-                                return send_rk_res(socket, addr, UUID_MISMATCH).await;
-                            }
-                            let ip_changed = peer.info.ip != ip;
-                            (
-                                peer.uuid != rk.uuid || peer.pk != rk.pk || ip_changed,
-                                ip_changed,
-                            )
-                        }
-                    };
-                    let mut req_pk = peer.read().await.reg_pk;
-                    if req_pk.1.elapsed().as_secs() > 6 {
-                        req_pk.0 = 0;
-                    } else if req_pk.0 > 2 {
-                        return send_rk_res(socket, addr, TOO_FREQUENT).await;
-                    }
-                    req_pk.0 += 1;
-                    req_pk.1 = Instant::now();
-                    peer.write().await.reg_pk = req_pk;
-                    if ip_changed {
-                        let mut lock = IP_CHANGES.lock().await;
-                        if let Some((tm, ips)) = lock.get_mut(&id) {
-                            if tm.elapsed().as_secs() > IP_CHANGE_DUR {
-                                *tm = Instant::now();
-                                ips.clear();
-                                ips.insert(ip.clone(), 1);
-                            } else if let Some(v) = ips.get_mut(&ip) {
-                                *v += 1;
-                            } else {
-                                ips.insert(ip.clone(), 1);
-                            }
-                        } else {
-                            lock.insert(
-                                id.clone(),
-                                (Instant::now(), HashMap::from([(ip.clone(), 1)])),
-                            );
-                        }
-                    }
-                    if changed {
-                        self.pm.update_pk(id, peer, addr, rk.uuid, rk.pk, ip).await;
-                    }
-                    let mut msg_out = RendezvousMessage::new();
-                    msg_out.set_register_pk_response(RegisterPkResponse {
-                        result: register_pk_response::Result::OK.into(),
-                        ..Default::default()
-                    });
-                    socket.send(&msg_out, addr).await?
                 }
                 Some(rendezvous_message::Union::PunchHoleRequest(ph)) => {
                     // UDP PunchHoleRequest is intentionally unsupported.
@@ -576,10 +513,23 @@ impl RendezvousServer {
         &mut self,
         bytes: &[u8],
         sink: &mut Option<Sink>,
+        peer_tx: &PeerTx,
+        reg_id: &mut Option<String>,
         addr: SocketAddr,
         key: &str,
         ws: bool,
     ) -> bool {
+        if bytes.is_empty() {
+            // BBKDesk: máy trả lời nhịp tim, ghi nhận máy vẫn trực tuyến
+            if let Some(id) = reg_id.as_ref() {
+                if let Some(peer) = self.pm.get_in_memory(id).await {
+                    let mut w = peer.write().await;
+                    w.socket_addr = addr;
+                    w.last_reg_time = Instant::now();
+                }
+            }
+            return true;
+        }
         if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(bytes) {
             match msg_in.union {
                 Some(rendezvous_message::Union::PunchHoleRequest(ph)) => {
@@ -658,19 +608,132 @@ impl RendezvousServer {
                     msg_out.set_test_nat_response(res);
                     Self::send_to_sink(sink, msg_out).await;
                 }
-                Some(rendezvous_message::Union::RegisterPk(_)) => {
-                    let res = register_pk_response::Result::NOT_SUPPORT;
-                    let mut msg_out = RendezvousMessage::new();
-                    msg_out.set_register_pk_response(RegisterPkResponse {
-                        result: res.into(),
-                        ..Default::default()
-                    });
-                    Self::send_to_sink(sink, msg_out).await;
+                // BBKDesk: cho phép máy đăng ký qua TCP/WebSocket. Bản gốc chỉ nhận qua UDP,
+                // mà Cloudflare Tunnel không chuyển được UDP.
+                Some(rendezvous_message::Union::RegisterPeer(rp)) => {
+                    if !rp.id.is_empty() && rp.id.len() <= MAX_PEER_ID_LEN {
+                        self.tcp_peers.lock().await.insert(try_into_v4(addr), peer_tx.clone());
+                        let msg_out = self.register_peer_response(rp.id, addr).await;
+                        Self::send_to_sink(sink, msg_out).await;
+                    }
+                    // Giữ kết nối mở: đây là kênh để máy chủ báo cho máy này khi có người kết nối tới
+                    return true;
+                }
+                Some(rendezvous_message::Union::RegisterPk(rk)) => {
+                    let id = rk.id.clone();
+                    if let Some(res) = self.register_pk(rk, addr).await {
+                        let ok = res == register_pk_response::Result::OK;
+                        if ok {
+                            // Kết nối này thành kênh của máy: mọi tin gửi tới máy đi qua đây
+                            if let Some(peer) = self.pm.get_in_memory(&id).await {
+                                let mut w = peer.write().await;
+                                w.socket_addr = addr;
+                                w.last_reg_time = Instant::now();
+                            }
+                            self.tcp_peers.lock().await.insert(try_into_v4(addr), peer_tx.clone());
+                            *reg_id = Some(id);
+                        }
+                        let mut msg_out = RendezvousMessage::new();
+                        msg_out.set_register_pk_response(RegisterPkResponse {
+                            result: res.into(),
+                            keep_alive: if ok { TCP_KEEP_ALIVE_SECS } else { 0 },
+                            ..Default::default()
+                        });
+                        Self::send_to_sink(sink, msg_out).await;
+                    }
+                    return true;
                 }
                 _ => {}
             }
         }
         false
+    }
+
+    /// Xử lý RegisterPk, dùng chung cho UDP và TCP/WebSocket (BBKDesk).
+    /// Trả về None nếu không cần trả lời.
+    async fn register_pk(
+        &mut self,
+        rk: RegisterPk,
+        addr: SocketAddr,
+    ) -> Option<register_pk_response::Result> {
+        if rk.uuid.is_empty() || rk.pk.is_empty() {
+            return None;
+        }
+        let id = rk.id;
+        let ip = addr.ip().to_string();
+        if id.len() < 6 || id.len() > MAX_PEER_ID_LEN {
+            return Some(UUID_MISMATCH);
+        } else if !self.check_ip_blocker(&ip, &id).await {
+            return Some(TOO_FREQUENT);
+        }
+        let peer = self.pm.get_or(&id).await;
+        let (changed, ip_changed) = {
+            let peer = peer.read().await;
+            if peer.uuid.is_empty() {
+                (true, false)
+            } else {
+                if peer.uuid == rk.uuid {
+                    if peer.info.ip != ip && peer.pk != rk.pk {
+                        log::warn!(
+                            "Peer {} ip/pk mismatch: {}/{:?} vs {}/{:?}",
+                            id,
+                            ip,
+                            rk.pk,
+                            peer.info.ip,
+                            peer.pk,
+                        );
+                        drop(peer);
+                        return Some(UUID_MISMATCH);
+                    }
+                } else {
+                    log::warn!(
+                        "Peer {} uuid mismatch: {:?} vs {:?}",
+                        id,
+                        rk.uuid,
+                        peer.uuid
+                    );
+                    drop(peer);
+                    return Some(UUID_MISMATCH);
+                }
+                let ip_changed = peer.info.ip != ip;
+                (
+                    peer.uuid != rk.uuid || peer.pk != rk.pk || ip_changed,
+                    ip_changed,
+                )
+            }
+        };
+        let mut req_pk = peer.read().await.reg_pk;
+        if req_pk.1.elapsed().as_secs() > 6 {
+            req_pk.0 = 0;
+        } else if req_pk.0 > 2 {
+            return Some(TOO_FREQUENT);
+        }
+        req_pk.0 += 1;
+        req_pk.1 = Instant::now();
+        peer.write().await.reg_pk = req_pk;
+        if ip_changed {
+            let mut lock = IP_CHANGES.lock().await;
+            if let Some((tm, ips)) = lock.get_mut(&id) {
+                if tm.elapsed().as_secs() > IP_CHANGE_DUR {
+                    *tm = Instant::now();
+                    ips.clear();
+                    ips.insert(ip.clone(), 1);
+                } else if let Some(v) = ips.get_mut(&ip) {
+                    *v += 1;
+                } else {
+                    ips.insert(ip.clone(), 1);
+                }
+            } else {
+                lock.insert(
+                    id.clone(),
+                    (Instant::now(), HashMap::from([(ip.clone(), 1)])),
+                );
+            }
+        }
+        if changed {
+            self.pm.update_pk(id, peer, addr, rk.uuid, rk.pk, ip).await;
+        }
+        Some(register_pk_response::Result::OK)
     }
 
     #[inline]
@@ -680,6 +743,12 @@ impl RendezvousServer {
         socket_addr: SocketAddr,
         socket: &mut FramedSocket,
     ) -> ResultType<()> {
+        let msg_out = self.register_peer_response(id, socket_addr).await;
+        socket.send(&msg_out, socket_addr).await
+    }
+
+    /// Cập nhật địa chỉ của máy khi nhận RegisterPeer, trả về RegisterPeerResponse.
+    async fn register_peer_response(&mut self, id: String, socket_addr: SocketAddr) -> RendezvousMessage {
         let (request_pk, ip_change) = if let Some(old) = self.pm.get_in_memory(&id).await {
             let mut old = old.write().await;
             let ip = socket_addr.ip();
@@ -714,7 +783,7 @@ impl RendezvousServer {
             request_pk,
             ..Default::default()
         });
-        socket.send(&msg_out, socket_addr).await
+        msg_out
     }
 
     #[inline]
@@ -1262,6 +1331,9 @@ impl RendezvousServer {
         ws: bool,
     ) -> ResultType<()> {
         let mut sink;
+        let (peer_tx, mut peer_rx) = mpsc::unbounded_channel::<RendezvousMessage>();
+        let mut reg_id: Option<String> = None;
+        let mut heartbeat = interval(Duration::from_secs(TCP_HEARTBEAT_SECS));
         if ws {
             use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
             let callback = |req: &Request, response: Response| {
@@ -1275,8 +1347,10 @@ impl RendezvousServer {
                 // reverse proxy, which overwrites these headers, should be able to
                 // connect to it.
                 // https://github.com/rustdesk/rustdesk-server/issues/634
+                // BBKDesk: Cloudflare Tunnel đặt Cf-Connecting-IP là đúng một IP của người dùng
                 let real_ip = headers
-                    .get("X-Real-IP")
+                    .get("Cf-Connecting-IP")
+                    .or_else(|| headers.get("X-Real-IP"))
                     .or_else(|| headers.get("X-Forwarded-For"))
                     .and_then(|header_value| header_value.to_str().ok());
                 if let Some(ip) = real_ip {
@@ -1298,10 +1372,23 @@ impl RendezvousServer {
             .await??;
             let (a, mut b) = ws_stream.split();
             sink = Some(Sink::Ws(a));
-            while let Ok(Some(Ok(msg))) = timeout(30_000, b.next()).await {
-                if let tungstenite::Message::Binary(bytes) = msg {
-                    if !self.handle_tcp(&bytes, &mut sink, addr, key, ws).await {
-                        break;
+            loop {
+                tokio::select! {
+                    res = timeout(30_000, b.next()) => {
+                        let Ok(Some(Ok(msg))) = res else { break };
+                        if let tungstenite::Message::Binary(bytes) = msg {
+                            if !self.handle_tcp(&bytes, &mut sink, &peer_tx, &mut reg_id, addr, key, ws).await {
+                                break;
+                            }
+                        }
+                    }
+                    Some(msg) = peer_rx.recv() => {
+                        Self::send_to_sink(&mut sink, msg).await;
+                    }
+                    _ = heartbeat.tick(), if reg_id.is_some() => {
+                        if let Some(Sink::Ws(ws)) = sink.as_mut() {
+                            allow_err!(ws.send(tungstenite::Message::Binary(Bytes::new())).await);
+                        }
                     }
                 }
             }
@@ -1310,10 +1397,30 @@ impl RendezvousServer {
             framed.codec_mut().set_max_packet_length(*MAX_MESSAGE);
             let (a, mut b) = framed.split();
             sink = Some(Sink::TcpStream(a));
-            while let Ok(Some(Ok(bytes))) = timeout(30_000, b.next()).await {
-                if !self.handle_tcp(&bytes, &mut sink, addr, key, ws).await {
-                    break;
+            loop {
+                tokio::select! {
+                    res = timeout(30_000, b.next()) => {
+                        let Ok(Some(Ok(bytes))) = res else { break };
+                        if !self.handle_tcp(&bytes, &mut sink, &peer_tx, &mut reg_id, addr, key, ws).await {
+                            break;
+                        }
+                    }
+                    Some(msg) = peer_rx.recv() => {
+                        Self::send_to_sink(&mut sink, msg).await;
+                    }
+                    _ = heartbeat.tick(), if reg_id.is_some() => {
+                        if let Some(Sink::TcpStream(s)) = sink.as_mut() {
+                            allow_err!(s.send(Bytes::new()).await);
+                        }
+                    }
                 }
+            }
+        }
+        {
+            // Chỉ gỡ nếu mục đó vẫn là của kết nối này
+            let mut peers = self.tcp_peers.lock().await;
+            if peers.get(&try_into_v4(addr)).is_some_and(|tx| tx.same_channel(&peer_tx)) {
+                peers.remove(&try_into_v4(addr));
             }
         }
         if sink.is_none() {

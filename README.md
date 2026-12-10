@@ -1,3 +1,9 @@
+> **BBKDesk Server** — bản sửa đổi của [RustDesk Server](https://github.com/rustdesk/rustdesk-server) do CÔNG TY CỔ PHẦN CÔNG NGHỆ BAMBOO K thực hiện, dùng làm máy chủ cho ứng dụng [BBKDesk](https://github.com/NguyenBinhasd/bbk_desk). Phát hành theo giấy phép AGPL-3.0 như bản gốc.
+>
+> **Thay đổi (10/12/2026):** `hbbs` nhận đăng ký thiết bị qua TCP/WebSocket (bản gốc chỉ nhận qua UDP) để chạy được sau proxy chỉ hỗ trợ WebSocket như Cloudflare Tunnel: giữ kết nối của từng thiết bị để chuyển yêu cầu kết nối tới, gửi nhịp tim 12 giây (`keep_alive` 30 giây), và đọc IP thật từ header `Cf-Connecting-IP`. Xem `src/rendezvous_server.rs` (các chỗ đánh dấu `BBKDesk`).
+>
+> **BBKDesk Server** is a modified version of RustDesk Server by Bamboo K Technology JSC, used as the server for the BBKDesk app and released under AGPL-3.0 like the original. **Changes (2026-12-10):** `hbbs` accepts device registration over TCP/WebSocket (upstream only accepts UDP) so it can run behind WebSocket-only proxies such as Cloudflare Tunnel: it keeps each device's connection to forward incoming connection requests, sends 12-second heartbeats (`keep_alive` 30s), and reads the real client IP from `Cf-Connecting-IP`. See `src/rendezvous_server.rs` (look for `BBKDesk`).
+
 # RustDesk Server Program
 
 [![build](https://github.com/rustdesk/rustdesk-server/actions/workflows/build.yaml/badge.svg)](https://github.com/rustdesk/rustdesk-server/actions/workflows/build.yaml)
